@@ -1,0 +1,87 @@
+name: Sincronizar podcast
+
+# Copia el RSS del podcast en podcast.generated.json para la versión web de la app
+# (los navegadores no pueden leer el RSS de anchor.fm directamente).
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "29 11,23 * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sincronizar-podcast
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Instalar lector de XML
+        run: npm install --no-save --no-package-lock fast-xml-parser@5.12.1
+
+      - name: Convertir el RSS
+        run: node scripts/sync-podcast.mjs
+
+      - name: Validar lista
+        run: |
+          node --input-type=module -e '
+          import fs from "node:fs";
+          const data = JSON.parse(fs.readFileSync("podcast.generated.json", "utf8"));
+
+          if (!Array.isArray(data.episodes) || data.episodes.length === 0) {
+            throw new Error("La lista del podcast está vacía o no es válida.");
+          }
+
+          const ids = new Set();
+
+          for (const episode of data.episodes) {
+            if (!episode.id || !episode.title || !episode.audioUrl || !episode.publishedAt) {
+              throw new Error("Un episodio tiene campos obligatorios vacíos.");
+            }
+
+            if (ids.has(episode.id)) {
+              throw new Error("Hay episodios duplicados en la lista.");
+            }
+
+            ids.add(episode.id);
+          }
+
+          console.log(`Lista válida: ${data.episodes.length} episodios.`);
+          '
+
+      - name: Guardar cambios en GitHub
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -- podcast.generated.json
+
+          if git diff --cached --quiet; then
+            echo "El podcast no cambió."
+            exit 0
+          fi
+
+          git commit -m "Actualizar episodios del podcast"
+
+          git fetch origin main
+
+          if ! git merge --no-edit FETCH_HEAD; then
+            echo "::error::No se pudieron integrar los cambios remotos. No se sobrescribió el repositorio."
+            git merge --abort || true
+            exit 1
+          fi
+
+          git push origin HEAD:main
